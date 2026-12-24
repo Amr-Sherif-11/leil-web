@@ -1946,23 +1946,36 @@ window.LeilFiles = (function () {
     const m = performance && performance.memory;
     return m && m.usedJSHeapSize ? Math.round(m.usedJSHeapSize / 1048576) : null;
   }
+  /* ميزانية الجهاز: ٣٠٪ افتراضي */
+  function budgetPct() {
+    const b = S.localBudget || '30';
+    if (b === 'custom') return Math.max(10, Math.min(100, Number(S.localPct) || 30));
+    return Number(b) || 30;
+  }
   function threadsFor() {
     const n = navigator.hardwareConcurrency || 4;
-    const c = S.localCores || 'half';
-    if (c === 'all') return n;
-    if (c === 'half') return Math.max(2, Math.floor(n / 2));   /* النصف، والحد الأدنى ٢ */
-    return Math.max(1, Math.min(n, Number(c) || 1));
+    return Math.max(2, Math.round(n * budgetPct() / 100));
   }
-  /* أكبر موديل بيسيب ٢ جيجا رام للسيستم على الأقل (٣.٥× حجم الملف = الموديل + الكاش) */
-  const MODEL_COST = { fast: 0.15, balanced: 0.5, smart: 1.2 };   /* جيجا تقديرية وقت التشغيل */
+  function ramBudgetGB() {
+    const ram = navigator.deviceMemory || 0;
+    return ram ? Math.round(ram * budgetPct() / 100 * 10) / 10 : 0;
+  }
+  const MODEL_COST = { fast: 0.15, balanced: 0.5, smart: 1.2 };   /* جيجا وقت التشغيل (تقديري) */
+  const MODEL_LABEL = { fast: 'SmolLM2 135M', balanced: 'Qwen2.5 0.5B', smart: 'Llama 3.2 1B / 1.5B' };
+  function modelCost(id) { return Math.round((MODEL_COST[id] || 0.5) * 2.2 * 10) / 10; }
   function bestChoice() {
     const ram = navigator.deviceMemory || 0;
-    if (!ram) return { id: 'fast', why: 'المتصفح مش بيقول الرام' };
-    if (ram < 4) return { id: null, why: 'الرام ' + ram + ' جيجا — مش كفاية للمحلي (محتاج ٤ على الأقل)' };
-    const free = ram - 2;
-    if (free >= MODEL_COST.smart * 2.8) return { id: 'smart', why: 'الرام ' + ram + ' جيجا — يسيب ٢ للسيستم والباقي للموديل' };
-    if (free >= MODEL_COST.balanced * 2.8) return { id: 'balanced', why: 'الرام ' + ram + ' جيجا — 0.5B هو الأنسب' };
-    return { id: 'fast', why: 'الرام ' + ram + ' جيجا — موديل صغير بس' };
+    const bud = ramBudgetGB();
+    if (!ram) return { id: 'fast', why: 'المتصفح مش بيقول الرام — موديل صغير بس' };
+    if (bud >= modelCost('smart')) return { id: 'smart', why: 'ميزانية ' + bud + ' جيجا من ' + ram };
+    if (bud >= modelCost('balanced')) return { id: 'balanced', why: 'ميزانية ' + bud + ' جيجا من ' + ram };
+    if (bud >= modelCost('fast')) return { id: 'fast', why: 'ميزانية ' + bud + ' جيجا من ' + ram };
+    return { id: null, why: 'الـ' + budgetPct() + '٪ من الرام = ' + bud + ' جيجا — مش كفاية لأي موديل' };
+  }
+  function budgetLine() {
+    const n = navigator.hardwareConcurrency || 0, ram = navigator.deviceMemory || 0;
+    return budgetPct() + '٪ من جهازك: ' + threadsFor() + ' أنوية من ' + (n || '؟') +
+      '، وحوالي ' + ramBudgetGB() + ' جيجا رام من ' + (ram || '؟');
   }
   let battery = { known: false, charging: true, level: 1 };
   function watchBattery() {
@@ -2092,7 +2105,7 @@ window.LeilFiles = (function () {
             ? '<p class="small" style="color:var(--gold)">انت على البطارية (' + Math.round(battery.level * 100) + '٪). المحلي بيسحب بطارية ويسخّن الجهاز — الأفضل تشتغل سحابي لحد ما توصّل الشاحن.</p>' : '';
           return '<div class="card devcard"><h3>المحلي على جهازك<span class="st">WebGPU متاح</span></h3>' + battWarn +
             '<p class="small">الرام: ' + (p.ram ? p.ram + ' جيجا (المتصفح بيقول ٨ كحد أقصى)' : 'المتصفح مش بيقول') +
-            ' · الأنوية: ' + (p.cores || '؟') + ' · أنسب موديل: <b>' + esc(ch.hint || rec.id) + '</b>' + (ch.size ? ' (' + esc(ch.size) + ')' : '') + '</p>' +
+            '</p><p class="small"><b>' + esc(budgetLine()) + '</b> · أنسب موديل: <b>' + esc(ch.hint || rec.id) + '</b>' + (ch.size ? ' (' + esc(ch.size) + ')' : '') + '</p>' +
             '<p class="small">التحميل مرة واحدة ويفضل محفوظ على جهازك. بعد كده كل الردود من جهازك، من غير أي سيرفر.</p>' +
             '<div class="row-inline"><button class="mini gold" data-act="local-load">نزّل الموديل وشغّله</button>' +
             '<button class="mini" data-act="nav" data-view="settings">إعدادات المحلي</button></div></div>';
@@ -2431,11 +2444,13 @@ window.LeilFiles = (function () {
       LOCAL.choices(S.localBackend === 'cpu' ? 'cpu' : 'gpu').map(ch => '<option value="' + ch.id + '"' + (S.localChoice === ch.id ? ' selected' : '') + '>' + ch.label + ' · ' + ch.size + '</option>').join('') + '</select>' +
       '<button class="mini gold" data-act="local-load">حمّل وشغّل</button><button class="mini" data-act="local-test">اختبار</button><button class="mini" data-act="local-cancel">إلغاء</button></div>' +
       '<p class="small" style="margin-top:8px"><b>' + esc(cap.text) + '</b></p>' +
-      '<div class="switch"><div><b>عدد الأنوية للمحلي</b><small>نصف الأنوية الافتراضي عشان الجهاز ميجمدش</small></div>' +
-      '<select id="set-cores" style="background:var(--bg2);border:1px solid var(--line);color:var(--txt);border-radius:10px;padding:8px">' +
-      [['half', 'نصف الأنوية (افتراضي)'], ['all', 'كل الأنوية'], ['1', 'نوية واحدة'], ['2', 'نويتين']]
-        .map(o => '<option value="' + o[0] + '"' + ((S.localCores || 'half') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('') +
+      '<div class="switch"><div><b>ميزانية الجهاز للمحلي</b><small>كام من قوة جهازك ياخد ليل</small></div>' +
+      '<select id="set-budget" style="background:var(--bg2);border:1px solid var(--line);color:var(--txt);border-radius:10px;padding:8px">' +
+      [['30', '30٪ (موصى به)'], ['50', '50٪'], ['100', '100٪'], ['custom', 'مخصص']]
+        .map(o => '<option value="' + o[0] + '"' + ((S.localBudget || '30') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('') +
       '</select></div>' +
+      ((S.localBudget || '30') === 'custom' ? '<div class="row"><input id="set-pct" type="number" min="10" max="100" value="' + (S.localPct || 30) + '" style="width:90px;background:var(--bg2);border:1px solid var(--line);color:var(--txt);border-radius:10px;padding:8px"><span class="small">٪</span></div>' : '') +
+      '<p class="small"><b>' + esc(budgetLine()) + '</b></p>' +
       (battery.known && !battery.charging ? '<p class="small" style="color:var(--gold)">انت على البطارية دلوقتي (' + Math.round(battery.level * 100) + '٪) — المحلي هيسحب بطارية، والسحابة أريح للجهاز.</p>' : '') +
       '<div class="switch"><div><b>طريقة التشغيل</b><small>تسريع الكارت أسرع، والمعالج بيشتغل على أي جهاز</small></div>' +
       '<select id="set-backend" style="background:var(--bg2);border:1px solid var(--line);color:var(--txt);border-radius:10px;padding:8px">' +
@@ -2555,7 +2570,13 @@ window.LeilFiles = (function () {
     input.value = ''; autosize(); saveChats(); indexMemory(text, 'chat', c.id); saveMem(); render();
     try { await ensureSummary(c); } catch (e) {}
     const routeCat = classifyRequest(text, { offline: S.engine === 'local' });
-    const routeOrder = S.routing === 'manual' ? S.order.slice() : routeFor(routeCat);
+    let routeOrder = S.routing === 'manual' ? S.order.slice() : routeFor(routeCat);
+    /* لو المسار المحلي بس والموديل مش محمّل — منسيبش الرسالة تفشل: نروح للسحابة ونقول كده */
+    if (!routeOrder.length || routeOrder.every(id => id === 'local')) {
+      routeOrder = S.routing === 'manual' ? (S.order || []).filter(id => id !== 'local') : routeFor('general');
+      if (!routeOrder.length) routeOrder = E.PROVIDERS.filter(p => !p.needsKey || (S.providers[p.id] || {}).key).map(p => p.id);
+    }
+    const localMissed = routeCat === 'offline' && !LOCAL.isLoaded();
     busy = true; $('#btn-send').disabled = true;
     $('#view').appendChild(typingNode());
     window.scrollTo({ top: document.body.scrollHeight });
@@ -2602,7 +2623,7 @@ window.LeilFiles = (function () {
           recordOutcome(routeCat, res.provider.id, true);
           (res.attempts || []).forEach(a => { if (a.why && a.why !== 'auth' && a.why !== 'empty') recordOutcome(routeCat, a.id, false); });
           c.msgs.push({ role:'assistant', content:res.text, provider:res.provider.name, model:res.model,
-            fallback:skipped.length ? skipped : null, route: CAT_LABEL[routeCat], ts:Date.now() });
+            fallback:skipped.length ? skipped : null, route: localMissed ? 'سحابة (المحلي مش محمّل)' : CAT_LABEL[routeCat], ts:Date.now() });
           indexMemory(res.text, 'chat', c.id);
         }
       } else {
@@ -2615,7 +2636,7 @@ window.LeilFiles = (function () {
         recordOutcome(routeCat, res.provider.id, true);
         (res.attempts || []).forEach(a => { if (a.why && a.why !== 'auth' && a.why !== 'empty') recordOutcome(routeCat, a.id, false); });
         c.msgs.push({ role:'assistant', content:res.text, provider:res.provider.name, model:res.model,
-          fallback:skipped.length ? skipped : null, route: CAT_LABEL[routeCat], ts:Date.now() });
+          fallback:skipped.length ? skipped : null, route: localMissed ? 'سحابة (المحلي مش محمّل)' : CAT_LABEL[routeCat], ts:Date.now() });
         indexMemory(res.text, 'chat', c.id);
       }
       saveChats(); saveMem();
@@ -2770,6 +2791,14 @@ window.LeilFiles = (function () {
     toast(orFree.length ? orFree.length + ' موديل مجاني' : 'مش قادر أجيب اللستة');
   }
   async function startLocal() {
+    /* فحص الميزانية الأول — قبل أي حاجة تانية، ومن غير ما نطلب WebGPU */
+    const wantId = S.localChoice || 'fast';
+    const cost = modelCost(wantId);
+    if (ramBudgetGB() && cost > ramBudgetGB()) {
+      localState = { progress:0, ready:false, loading:false, model:'', error:'budget',
+        text:'الموديل «' + (MODEL_LABEL[wantId] || wantId) + '» محتاج ~' + cost + ' جيجا رام، وميزانية جهازك ' + ramBudgetGB() + ' جيجا (' + budgetPct() + '٪ من ' + (navigator.deviceMemory || '؟') + ' جيجا). اختار موديل أصغر أو زوّد النسبة.' };
+      render(); toast('الموديل أكبر من ميزانية الجهاز'); return;
+    }
     localState = { progress:0, text:'بنجهّز…', loading:true, ready:false, model:'', error:'' };
     render();
     const sup = await LOCAL.supported();
@@ -2992,7 +3021,8 @@ window.LeilFiles = (function () {
     else if (id === 'set-device') { S.deviceMode = e.target.value; saveSettings(); render(); }
     else if (id === 'set-bridge') { S.bridgeUrl = e.target.value.trim(); saveSettings(); }
     else if (id === 'set-engine') { S.engine = e.target.value; saveSettings(); }
-    else if (id === 'set-cores') { S.localCores = e.target.value; saveSettings(); toast('هيتطبق مع التحميل الجاي'); }
+    else if (id === 'set-budget') { S.localBudget = e.target.value; saveSettings(); render(); toast('هيتطبق مع التحميل الجاي'); }
+    else if (id === 'set-pct') { S.localPct = Math.max(10, Math.min(100, Number(e.target.value) || 30)); saveSettings(); }
     else if (act === 'set-offline') { S.offline = !S.offline; saveSettings(); applyOffline(); render(); toast(S.offline ? 'أوفلاين صرف: مفيش أي طلب شبكة' : 'النت رجع'); }
     else if (id === 'local-choice') { S.localChoice = e.target.value; saveSettings(); }
     else if (id === 'set-backend') { S.localBackend = e.target.value; LOCAL.setBackend(e.target.value); saveSettings(); render(); }
