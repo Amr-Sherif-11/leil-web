@@ -304,6 +304,7 @@ body.no-composer .view{padding-bottom:calc(110px + env(safe-area-inset-bottom))}
 
 .prov p,.prow{line-height:1.85}
 .card p{margin:0 0 10px}
+.iso{unicode-bidi:isolate;direction:ltr}
 
 </style>
 </head>
@@ -1048,17 +1049,37 @@ window.LeilCpu = (function () {
   async function load(choice, onProgress) {
     if (loading) throw new Error('فيه تحميل شغال');
     loading = true; cancelled = false;
+    let lastProgress = 0, lastText = '';
+    const say = (progress, text) => { lastProgress = progress; lastText = text; if (onProgress) onProgress({ progress: progress, text: text }); };
+    const t0 = Date.now();
+    /* مؤقت حقيقي: بيقول للواجهة إحنا فين حتى لو المكتبة ساكتة (التهيئة بعد التحميل بتاخد وقت) */
+    const tick = setInterval(() => {
+      const s = Math.round((Date.now() - t0) / 1000);
+      if (cancelled) return;
+      say(lastProgress >= 1 ? 1 : lastProgress, 'بجهّز الموديل… ' + s + ' ث' + (lastProgress >= 1 ? ' (تهيئة الذاكرة)' : ''));
+    }, 2000);
     try {
       await libLoad();
-      if (threads > 0) { try { lib.env.backends.onnx.wasm.numThreads = threads; } catch (e) {} }
+      /* الأنوية المتعددة في WASM محتاجة SharedArrayBuffer + عزل كامل للصفحة.
+         من غيرهم المكتبة بتعلّق في التهيئة — فبنسيبها نوية واحدة. */
+      let usedThreads = 1;
+      try {
+        const canThread = (typeof SharedArrayBuffer !== 'undefined') && (self.crossOriginIsolated === true);
+        usedThreads = canThread && threads > 0 ? threads : 1;
+        lib.env.backends.onnx.wasm.numThreads = usedThreads;
+      } catch (e) {}
+      if (onProgress) onProgress({ progress: 0, text: 'بنجهّز بـ' + usedThreads + ' نوية…' });
       const c = CHOICES.find(x => x.id === choice) || CHOICES[0];
-      gen = await lib.pipeline('text-generation', c.repo, {
+      const p = lib.pipeline('text-generation', c.repo, {
         dtype: 'q4', device: 'wasm',
-        progress_callback: p => onProgress && onProgress({ progress: p.progress || 0, text: (p.file || '') + ' ' + (p.status || '') })
+        progress_callback: ev => say(ev.progress || 0, (ev.file || '') + ' ' + (ev.status || ''))
       });
+      const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error('التهيئة واخدة وقت طويل (٨ دقايق) — جرّب موديل أصغر أو متصفح تاني')), 480000));
+      gen = await Promise.race([p, timeout]);
       loaded = c.repo;
+      say(1, 'جاهز: ' + c.repo.split('/').pop());
       return { model: c.repo, backend: 'cpu' };
-    } finally { loading = false; }
+    } finally { clearInterval(tick); loading = false; }
   }
   function isLoaded() { return !!gen && !cancelled; }
   function info() { return { loaded: isLoaded(), model: loaded, backend: 'cpu' }; }
@@ -1750,11 +1771,38 @@ window.LeilFiles = (function () {
   const isDesktop = () => detectDevice() === 'desktop';
 
   /* ---------- markdown ---------- */
+  /* عزل المقاطع الرياضية/اللاتينية جوه نص عربي — من غير كده الـbidi بيقلب المعادلة.
+     الفكرة: الكلمات العربية (حرفين أو أكتر) بتفصل المقاطع؛ أي مقطع بينهم فيه رموز أو لاتيني
+     بيتعزل كوحدة واحدة بـdir=ltr. الحروف العربية المفردة (ح، أ، ب) بتتحسب جوه المعادلة. */
+  function wrapMathChunk(chunk) {
+    const core = String(chunk).trim();
+    if (!core) return chunk;
+    if (!/[A-Za-z0-9=+\u00D7\u00F7\u222A\u2229\u221A\u03A3\u00B1<>\u2264\u2265^_%\u2205\u2211\u2192]/.test(core)) return chunk;
+    const lead = chunk.match(/^\s*/)[0], trail = chunk.match(/\s*$/)[0];
+    return lead + '<span class="iso" dir="ltr">' + core + '</span>' + trail;
+  }
+  function isoText(text) {
+    const word = /[\u0600-\u06FF]{2,}/g;
+    return String(text || '').split('\n').map(line => {
+      let out = '', last = 0, m;
+      word.lastIndex = 0;
+      while ((m = word.exec(line))) {
+        out += wrapMathChunk(line.slice(last, m.index)) + m[0];
+        last = m.index + m[0].length;
+      }
+      out += wrapMathChunk(line.slice(last));
+      return out;
+    }).join('\n');
+  }
+  function isoHtml(html) {
+    return String(html || '').split(/(<[^>]+>)/).map(part => part.charAt(0) === '<' ? part : isoText(part)).join('');
+  }
+
   function inline(s) {
-    return s.replace(/`([^`]+)`/g, (m, c) => '<code>' + c + '</code>')
+    return isoHtml(s.replace(/`([^`]+)`/g, (m, c) => '<code>' + c + '</code>')
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
       .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-      .replace(/(^|\s)(https?:\/\/[^\s<]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+      .replace(/(^|\s)(https?:\/\/[^\s<]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>'));
   }
   function md(src) {
     const parts = String(src || '').split(/```/);
@@ -2809,7 +2857,17 @@ window.LeilFiles = (function () {
     }
     localState = { progress:0, text:'بنجهّز…', loading:true, ready:false, model:'', error:'' };
     render();
-    const sup = S.localBackend === 'cpu' ? { ok: true, mode: 'cpu' } : await LOCAL.supported();
+    /* LeilLocal عنده probe مش supported — والـprobe نفسه بيرجع cpu لو WebGPU مش متاح */
+    let sup = { ok: true, mode: 'cpu' };
+    if (S.localBackend !== 'cpu') {
+      try {
+        sup = await Promise.race([
+          LOCAL.probe().then(r => ({ ok: true, mode: r.mode, why: r.why })),
+          new Promise(r => setTimeout(() => r({ ok: true, mode: 'cpu', slow: true, why: 'WebGPU مردّش في الوقت' }), 5000))
+        ]);
+      } catch (e) { sup = { ok: true, mode: 'cpu', why: String(e.message || e) }; }
+    }
+    if (sup.slow) { try { LOCAL.setBackend('cpu'); } catch (e) {} localState.text = 'WebGPU مردّش في الوقت — بنكمل على المعالج'; render(); }
     if (!sup.ok) {
       localState.loading = false;
       localState.text = 'جهازك أو متصفحك مش بيدعم WebGPU (' + sup.why + '). التطبيق هيستخدم السحابة بدل منه.';
@@ -2817,14 +2875,20 @@ window.LeilFiles = (function () {
     }
     try {
       if (LOCAL.setThreads) LOCAL.setThreads(threadsFor());
+      const loadT0 = Date.now();
       const r = await LOCAL.load(S.localChoice, p => {
-        localState.progress = p.progress; localState.text = p.text || '';
+        localState.progress = p.progress;
+        const el2 = Math.round((Date.now() - loadT0) / 1000);
+        localState.text = (p.progress >= 1)
+          ? 'بجهّز الموديل… ' + el2 + ' ث (تحميل خلص، بجهّز الذاكرة)'
+          : (p.text || '');
         const bar = document.querySelector('#local-bar > div');
         if (bar) bar.style.width = Math.min(100, Math.max(0, Math.round((p.progress || 0) * 100))) + '%';
         const t = document.querySelector('#local-bar');
         if (t && t.nextElementSibling) t.nextElementSibling.textContent = localState.text;
       });
-      localState = { progress:1, text:'جاهز: ' + r.modelId, loading:false, ready:true, model:r.modelId, error:'' };
+      const mname = String(r.model || r.modelId || S.localChoice || '').split('/').pop();
+      localState = { progress:1, text:'جاهز: ' + mname, loading:false, ready:true, model:mname, error:'' };
       render(); toast('المحرك المحلي جاهز');
     } catch (e) {
       localState = { progress:0, text:'فشل التحميل: ' + e.message, loading:false, ready:false, model:'', error:e.message };
